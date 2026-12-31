@@ -1,0 +1,184 @@
+--- a/home/uli/bin/helga-fax-maske
++++ b/home/uli/bin/helga-fax-maske
+@@ -1,11 +1,17 @@
+-#!/usr/bin/env python3
+-import webbrowser
++#!/home/uli/helga-wache/venv/bin/python
++import time
+ from pathlib import Path
+ import tkinter as tk
+ from tkinter import messagebox
++from selenium import webdriver
++from selenium.webdriver.firefox.options import Options
++from selenium.webdriver.common.by import By
++from selenium.webdriver.support.ui import WebDriverWait, Select
++from selenium.webdriver.support import expected_conditions as EC
++from selenium.common.exceptions import TimeoutException
+
+ root = tk.Tk()
+ root.title("Helga – FAX")
+-root.geometry("700x600")
++root.geometry("700x760")
+
+ tk.Label(root, text="FAX-Nummer:").pack(anchor="w", padx=10, pady=(10, 0))
+@@ -28,8 +34,111 @@
+ )
+
++tk.Label(root, text="FRITZ!Box Benutzername:").pack(
++    anchor="w", padx=10, pady=(10, 0)
++)
++benchuser = tk.Entry(root)
++benchuser.pack(fill="x", padx=10)
++
++tk.Label(root, text="FRITZ!Box Passwort:").pack(
++    anchor="w", padx=10, pady=(5, 0)
++)
++benchpass = tk.Entry(root, show="*")
++benchpass.pack(fill="x", padx=10)
++
++def sende_fax(benutzer, passwort, nummer, inhalt):
++    opts = Options()
++    opts.binary_location = "/usr/bin/firefox-esr"
++    opts.add_argument("-headless")
++
++    driver = webdriver.Firefox(options=opts)
++    try:
++        driver.get("http://fritz.box")
++
++        if driver.find_elements(By.ID, "uiPassInput"):
++            passwort_feld = driver.find_element(By.ID, "uiPassInput")
++            driver.find_element(By.ID, "uiViewUser").send_keys(benutzer)
++            passwort_feld.send_keys(passwort)
++            driver.find_element(By.ID, "submitLoginBtn").click()
++
++            try:
++                WebDriverWait(driver, 20).until(EC.staleness_of(passwort_feld))
++            except TimeoutException:
++                raise RuntimeError("FRITZ!Box-Login nicht erfolgreich.")
++
++            WebDriverWait(driver, 20).until(
++                lambda d: d.execute_script("return document.readyState") == "complete"
++            )
++
++            if driver.find_elements(By.CSS_SELECTOR, 'input[type="password"]'):
++                raise RuntimeError(
++                    "Login nicht erfolgreich oder zusätzliche Bestätigung erforderlich."
++                )
++
++        tel = driver.find_element(By.ID, "tel")
++        driver.execute_script("arguments[0].click()", tel)
++        time.sleep(1)
++
++        fax_menu = []
++        for element in driver.find_elements(By.XPATH, "//a|//button"):
++            label = (
++                element.text
++                or element.get_attribute("textContent")
++                or ""
++            ).strip()
++            if label.lower() == "fax":
++                fax_menu.append(element)
++
++        if not fax_menu:
++            raise RuntimeError("FAX-Menü nicht gefunden.")
++
++        driver.execute_script("arguments[0].click()", fax_menu[0])
++
++        new_fax = WebDriverWait(driver, 15).until(
++            EC.presence_of_element_located((By.CSS_SELECTOR, "button.newFax"))
++        )
++        driver.execute_script("arguments[0].click()", new_fax)
++
++        WebDriverWait(driver, 15).until(
++            lambda d: any(
++                feld.is_displayed()
++                for feld in d.find_elements(By.CSS_SELECTOR, "input, textarea")
++            )
++        )
++
++        auswahl = Select(driver.find_element(By.ID, "uiFonbooks"))
++        for option in auswahl.options:
++            if "manuell" in option.text.lower():
++                auswahl.select_by_visible_text(option.text)
++                break
++        time.sleep(1)
++
++        for feld_id, wert in (
++            ("uiViewDest", ""),
++            ("uiViewDestNum", nummer),
++            ("uiViewFaxText", inhalt),
++        ):
++            feld = driver.find_element(By.ID, feld_id)
++            feld.clear()
++            if wert:
++                feld.send_keys(wert)
++
++        driver.find_element(By.NAME, "btn_send").click()
++        time.sleep(5)
++        return (
++            "Der Senden-Knopf wurde betätigt. "
++            "Bitte den Status im Faxjournal der FRITZ!Box prüfen."
++        )
++    finally:
++        try:
++            driver.quit()
++        except Exception:
++            pass
++
+ def prepare():
+     to = number.get().strip()
+     body = text.get("1.0", "end-1c").strip()
+     sign = signature.get("1.0", "end-1c").strip()
++    benutzer = benchuser.get().strip()
++    passwort = benchpass.get()
+     if not to or not body or not sign or not any(c.isdigit() for c in to):
+         messagebox.showerror(
+@@ -38,8 +147,14 @@
+         )
+         return
++    if not benutzer or not passwort:
++        messagebox.showerror(
++            "FRITZ!Box-Anmeldung",
++            "Bitte FRITZ!Box-Benutzername und Passwort eintragen.",
++        )
++        return
+
+     complete = f"{body}\n\n{sign}"
+     if not messagebox.askyesno(
+-        "FAX-Vorlage prüfen",
++        "FAX wirklich senden?",
+         f"Empfänger: {to}\n\n{complete}",
+     ):
+@@ -49,18 +164,21 @@
+     target.write_text(f"An: {to}\n\n{complete}\n", encoding="utf-8")
+     target.chmod(0o600)
+-    root.clipboard_clear()
+-    root.clipboard_append(complete)
+-    webbrowser.open("http://fritz.box")
+-    messagebox.showinfo(
+-        "FAX-Vorlage geöffnet",
+-        "Der Text einschließlich Signatur wurde kopiert.\n\n"
+-        "In der FRITZ!Box: Telefonie → Fax → Fax versenden.\n"
+-        "Empfänger prüfen, Text einfügen und auf Senden klicken.\n\n"
+-        "Dieses Programm versendet kein FAX.",
+-    )
++
++    try:
++        ergebnis = sende_fax(benutzer, passwort, to, complete)
++    except Exception as exc:
++        fehler = str(exc)
++        if passwort:
++            fehler = fehler.replace(passwort, "***")
++        messagebox.showerror("FAX-Versand fehlgeschlagen", fehler)
++    else:
++        messagebox.showinfo("FAX-Versand", ergebnis)
++    finally:
++        benchpass.delete(0, "end")
++
+
+ tk.Button(
+     root,
+-    text="Vorschau und FAX-Vorlage öffnen",
++    text="Vorschau und FAX senden",
+     command=prepare,
+ ).pack(pady=10)
